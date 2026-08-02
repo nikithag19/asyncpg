@@ -1268,7 +1268,16 @@ async def _cancel(*, loop, addr, params: _ConnectionParameters,
     if isinstance(addr, str):
         tr, pr = await loop.create_unix_connection(CancelProto, addr)
     else:
-        if params.ssl and params.sslmode != SSLMode.allow:
+        if params.ssl and params.ssl_negotiation is SSLNegotiation.direct:
+            # For direct TLS connections, the cancel connection must also
+            # use direct TLS -- performing the postgres SSLRequest handshake
+            # against a direct-TLS-only server causes the server to drop the
+            # socket, which surfaces as "unexpected connection lost" and
+            # leaks the backend that was handling the cancelled query.
+            # See https://github.com/MagicStack/asyncpg/issues/1211
+            tr, pr = await loop.create_connection(
+                CancelProto, *addr, ssl=params.ssl)
+        elif params.ssl and params.sslmode != SSLMode.allow:
             tr, pr = await _create_ssl_connection(
                 CancelProto,
                 *addr,

@@ -1656,6 +1656,119 @@ gsslib=sspi
                     await asyncpg.connect(**{arg: val})
 
 
+class TestCancelPath(tb.TestCase):
+    # Unit tests for the transport selection inside connect_utils._cancel.
+    # These verify that the cancel-request connection follows the same
+    # negotiation mode as the primary connection (regression for #1211).
+
+    def _make_params(self, ssl_ctx, sslmode, ssl_negotiation):
+        return connect_utils._ConnectionParameters(
+            user='u', password=None, database='d',
+            ssl=ssl_ctx, sslmode=sslmode,
+            ssl_negotiation=ssl_negotiation,
+            server_settings=None, target_session_attrs='any',
+            krbsrvname=None, gsslib=None,
+        )
+
+    async def _run_cancel(self, addr, params):
+        # Fake loop that records how the cancel path attempted to connect,
+        # then hands back a transport that immediately signals disconnect.
+        recorded = {}
+
+        class FakeTransport:
+            def write(self, data):
+                recorded['wrote'] = data
+
+            def close(self):
+                recorded['closed'] = True
+
+            def get_extra_info(self, name):
+                # Return a duck-typed socket-like object that satisfies
+                # _set_nodelay without hitting a real socket.
+                class _S:
+                    family = socket.AF_INET
+                    def setsockopt(self, *a, **kw):
+                        pass
+                return _S()
+
+        class FakeLoop:
+            async def create_connection(self, factory, host=None, port=None,
+                                        *, ssl=None):
+                recorded['kind'] = 'direct_ssl' if ssl else 'plain'
+                recorded['ssl'] = ssl
+                recorded['host'] = host
+                recorded['port'] = port
+                proto = factory()
+                # Fulfil on_disconnect so _cancel returns promptly.
+                proto.on_disconnect.set_result(True)
+                return FakeTransport(), proto
+
+            async def create_unix_connection(self, factory, path):
+                recorded['kind'] = 'unix'
+                recorded['path'] = path
+                proto = factory()
+                proto.on_disconnect.set_result(True)
+                return FakeTransport(), proto
+
+        async def fake_ssl_conn(protocol_factory, host, port, *,
+                                loop, ssl_context, ssl_is_advisory=False):
+            recorded['kind'] = 'starttls_ssl'
+            recorded['ssl'] = ssl_context
+            recorded['host'] = host
+            recorded['port'] = port
+            proto = protocol_factory()
+            proto.on_disconnect.set_result(True)
+            return FakeTransport(), proto
+
+        with unittest.mock.patch.object(
+            connect_utils, '_create_ssl_connection', fake_ssl_conn
+        ):
+            await connect_utils._cancel(
+                loop=FakeLoop(), addr=addr, params=params,
+                backend_pid=1, backend_secret=2)
+        return recorded
+
+    async def test_cancel_direct_tls_uses_direct_transport(self):
+        # THE bug fix: direct-TLS main connection must yield a direct-TLS
+        # cancel connection -- not a STARTTLS negotiation.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        params = self._make_params(
+            ctx, SSLMode.require, connect_utils.SSLNegotiation.direct)
+        rec = await self._run_cancel(('h', 5432), params)
+        self.assertEqual(rec['kind'], 'direct_ssl')
+        self.assertIs(rec['ssl'], ctx)
+
+    async def test_cancel_postgres_ssl_uses_starttls(self):
+        # Non-direct TLS: preserve the pre-existing STARTTLS negotiation.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        params = self._make_params(
+            ctx, SSLMode.require, connect_utils.SSLNegotiation.postgres)
+        rec = await self._run_cancel(('h', 5432), params)
+        self.assertEqual(rec['kind'], 'starttls_ssl')
+
+    async def test_cancel_sslmode_allow_uses_plain(self):
+        # sslmode=allow should still take the plaintext cancel path.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        params = self._make_params(
+            ctx, SSLMode.allow, connect_utils.SSLNegotiation.postgres)
+        rec = await self._run_cancel(('h', 5432), params)
+        self.assertEqual(rec['kind'], 'plain')
+
+    async def test_cancel_plain_tcp(self):
+        params = self._make_params(
+            None, SSLMode.disable, connect_utils.SSLNegotiation.postgres)
+        rec = await self._run_cancel(('h', 5432), params)
+        self.assertEqual(rec['kind'], 'plain')
+
+    async def test_cancel_unix_socket(self):
+        # UNIX socket cancel path must not touch TLS regardless of params.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        params = self._make_params(
+            ctx, SSLMode.require, connect_utils.SSLNegotiation.direct)
+        rec = await self._run_cancel('/tmp/.s.PGSQL.5432', params)
+        self.assertEqual(rec['kind'], 'unix')
+
+
 class TestConnection(tb.ConnectedTestCase):
 
     async def test_connection_isinstance(self):
@@ -1977,6 +2090,45 @@ class TestSSLConnection(BaseTestSSLConnection):
         tasks = [worker() for _ in range(100)]
         await asyncio.gather(*tasks)
         await pool.close()
+
+    async def test_ssl_connection_cancel_no_leak(self):
+        # Regression test for issue #1211: cancel path on a TLS
+        # connection must not raise and must not leak the backend.
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+
+        con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context)
+        try:
+            self.assertTrue(con._protocol.is_ssl)
+
+            before = await con.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE usename = current_user"
+            )
+
+            with self.assertRaises(asyncio.TimeoutError):
+                await con.execute('SELECT pg_sleep(5)', timeout=0.5)
+
+            # Connection is reusable and the value roundtrips cleanly.
+            self.assertEqual(await con.fetchval('SELECT 123'), 123)
+
+            # Give the server a moment to reap the cancelled backend, then
+            # verify the backend count matches the pre-cancel state (i.e.
+            # no leaked backend from a stuck cancel-request connection).
+            for _ in range(20):
+                after = await con.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE usename = current_user"
+                )
+                if after == before:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertEqual(after, before)
+        finally:
+            await con.close()
 
     async def test_executemany_uvloop_ssl_issue_700(self):
         ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)

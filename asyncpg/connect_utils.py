@@ -1268,7 +1268,20 @@ async def _cancel(*, loop, addr, params: _ConnectionParameters,
     if isinstance(addr, str):
         tr, pr = await loop.create_unix_connection(CancelProto, addr)
     else:
-        if params.ssl and params.sslmode != SSLMode.allow:
+        if (
+            params.ssl
+            and params.ssl_negotiation is SSLNegotiation.direct
+        ):
+            # Parent connection used direct TLS: the server expects TLS
+            # bytes immediately on the wire and will drop the socket if
+            # it receives an SSLRequest first.  Mirror the main connect
+            # path (see __connect_addr) and open a direct-TLS transport
+            # for the CancelRequest as well; otherwise the cancel is
+            # silently dropped and the backend query keeps running,
+            # leaking the connection until it eventually completes.
+            tr, pr = await loop.create_connection(
+                CancelProto, *addr, ssl=params.ssl)
+        elif params.ssl and params.sslmode != SSLMode.allow:
             tr, pr = await _create_ssl_connection(
                 CancelProto,
                 *addr,

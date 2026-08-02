@@ -1671,8 +1671,9 @@ class TestCancelPath(tb.TestCase):
         )
 
     async def _run_cancel(self, addr, params):
-        # Fake loop that records how the cancel path attempted to connect,
-        # then hands back a transport that immediately signals disconnect.
+        # Uses the real running loop but stubs out the connection-creation
+        # methods so we can observe which branch _cancel took without
+        # opening a real socket.
         recorded = {}
 
         class FakeTransport:
@@ -1683,32 +1684,31 @@ class TestCancelPath(tb.TestCase):
                 recorded['closed'] = True
 
             def get_extra_info(self, name):
-                # Return a duck-typed socket-like object that satisfies
-                # _set_nodelay without hitting a real socket.
+                # Duck-typed socket that satisfies _set_nodelay.
                 class _S:
                     family = socket.AF_INET
                     def setsockopt(self, *a, **kw):
                         pass
                 return _S()
 
-        class FakeLoop:
-            async def create_connection(self, factory, host=None, port=None,
-                                        *, ssl=None):
-                recorded['kind'] = 'direct_ssl' if ssl else 'plain'
-                recorded['ssl'] = ssl
-                recorded['host'] = host
-                recorded['port'] = port
-                proto = factory()
-                # Fulfil on_disconnect so _cancel returns promptly.
-                proto.on_disconnect.set_result(True)
-                return FakeTransport(), proto
+        loop = asyncio.get_running_loop()
 
-            async def create_unix_connection(self, factory, path):
-                recorded['kind'] = 'unix'
-                recorded['path'] = path
-                proto = factory()
-                proto.on_disconnect.set_result(True)
-                return FakeTransport(), proto
+        async def fake_create_connection(factory, host=None, port=None,
+                                         *, ssl=None, **kw):
+            recorded['kind'] = 'direct_ssl' if ssl else 'plain'
+            recorded['ssl'] = ssl
+            recorded['host'] = host
+            recorded['port'] = port
+            proto = factory()
+            proto.on_disconnect.set_result(True)
+            return FakeTransport(), proto
+
+        async def fake_create_unix_connection(factory, path, **kw):
+            recorded['kind'] = 'unix'
+            recorded['path'] = path
+            proto = factory()
+            proto.on_disconnect.set_result(True)
+            return FakeTransport(), proto
 
         async def fake_ssl_conn(protocol_factory, host, port, *,
                                 loop, ssl_context, ssl_is_advisory=False):
@@ -1720,12 +1720,32 @@ class TestCancelPath(tb.TestCase):
             proto.on_disconnect.set_result(True)
             return FakeTransport(), proto
 
-        with unittest.mock.patch.object(
-            connect_utils, '_create_ssl_connection', fake_ssl_conn
-        ):
-            await connect_utils._cancel(
-                loop=FakeLoop(), addr=addr, params=params,
-                backend_pid=1, backend_secret=2)
+        orig_cc = loop.create_connection
+        orig_cuc = loop.create_unix_connection if hasattr(
+            loop, 'create_unix_connection') else None
+        loop.create_connection = fake_create_connection
+        if orig_cuc is not None:
+            loop.create_unix_connection = fake_create_unix_connection
+        else:
+            # Windows loops lack create_unix_connection; add a stub so
+            # UNIX-socket branch can still be tested.
+            loop.create_unix_connection = fake_create_unix_connection
+        try:
+            with unittest.mock.patch.object(
+                connect_utils, '_create_ssl_connection', fake_ssl_conn
+            ):
+                await connect_utils._cancel(
+                    loop=loop, addr=addr, params=params,
+                    backend_pid=1, backend_secret=2)
+        finally:
+            loop.create_connection = orig_cc
+            if orig_cuc is not None:
+                loop.create_unix_connection = orig_cuc
+            else:
+                try:
+                    del loop.create_unix_connection
+                except AttributeError:
+                    pass
         return recorded
 
     async def test_cancel_direct_tls_uses_direct_transport(self):

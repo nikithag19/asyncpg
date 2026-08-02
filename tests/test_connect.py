@@ -2377,3 +2377,421 @@ def _get_connected_host(con):
     if isinstance(peername, tuple):
         peername = "".join((str(s) for s in peername if s))
     return peername
+
+
+@unittest.skipIf(os.environ.get('PGHOST'), 'unmanaged cluster')
+class TestDirectTLSCancelConnection(BaseTestSSLConnection):
+    """Tests for cancel request handling over direct TLS connections.
+
+    Verifies that when a query is cancelled on a direct TLS connection,
+    the cancel request correctly uses direct TLS (not SSL negotiation),
+    preventing 'unexpected connection lost' errors and connection leaks.
+
+    See: https://github.com/MagicStack/asyncpg/issues/1211
+    """
+
+    def _add_hba_entry(self):
+        self.cluster.add_hba_entry(
+            type='hostssl', address=ipaddress.ip_network('127.0.0.0/24'),
+            database='postgres', user='ssl_user',
+            auth_method='trust')
+
+        self.cluster.add_hba_entry(
+            type='hostssl', address=ipaddress.ip_network('::1/128'),
+            database='postgres', user='ssl_user',
+            auth_method='trust')
+
+    def _make_direct_tls_ssl_context(self):
+        """Create an SSL context suitable for direct TLS (with ALPN)."""
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+        ssl_context.set_alpn_protocols(['postgresql'])
+        return ssl_context
+
+    async def _get_server_pid_count(self, con):
+        """Return the count of active backends from pg_stat_activity."""
+        return await con.fetchval(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = 'postgres' AND pid != pg_backend_pid()"
+        )
+
+    @unittest.skipIf(
+        not hasattr(ssl.SSLContext, 'set_alpn_protocols'),
+        'ALPN not supported')
+    async def test_direct_tls_cancel_no_error(self):
+        """Cancel on a direct TLS connection must complete without error.
+
+        Previously, the cancel request would use SSL negotiation instead
+        of direct TLS, causing the server to drop the cancel connection
+        and raise an 'unexpected connection lost' error.
+        """
+        ssl_context = self._make_direct_tls_ssl_context()
+
+        con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context,
+            direct_tls=True)
+
+        try:
+            # Verify the connection is encrypted
+            self.assertIsNotNone(
+                con._transport.get_extra_info('ssl_object'))
+
+            # Start a long-running query and cancel it
+            with self.assertRaises(asyncio.TimeoutError):
+                await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+
+            # Connection must still be usable after cancel
+            self.assertEqual(await con.fetchval('SELECT 42'), 42)
+        finally:
+            await con.close()
+
+    @unittest.skipIf(
+        not hasattr(ssl.SSLContext, 'set_alpn_protocols'),
+        'ALPN not supported')
+    async def test_direct_tls_cancel_no_connection_leak(self):
+        """Cancel on direct TLS must not leak server-side connections.
+
+        Counts pg_stat_activity before and after a cancel to ensure no
+        leaked backend connections remain.
+        """
+        ssl_context = self._make_direct_tls_ssl_context()
+
+        # Use a monitoring connection (negotiated SSL) for pg_stat_activity
+        mon_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        mon_ssl.load_verify_locations(SSL_CA_CERT_FILE)
+        mon_con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=mon_ssl)
+
+        try:
+            count_before = await self._get_server_pid_count(mon_con)
+
+            con = await self.connect(
+                host='localhost',
+                user='ssl_user',
+                ssl=ssl_context,
+                direct_tls=True)
+            try:
+                with self.assertRaises(asyncio.TimeoutError):
+                    await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+
+                # Connection must still work
+                self.assertEqual(await con.fetchval('SELECT 1'), 1)
+            finally:
+                await con.close()
+
+            # Allow a moment for the server to clean up
+            await asyncio.sleep(0.5)
+
+            count_after = await self._get_server_pid_count(mon_con)
+            self.assertEqual(count_before, count_after,
+                             'Server-side connection leak detected after '
+                             'cancel on direct TLS connection')
+        finally:
+            await mon_con.close()
+
+    @unittest.skipIf(
+        not hasattr(ssl.SSLContext, 'set_alpn_protocols'),
+        'ALPN not supported')
+    async def test_direct_tls_vs_negotiated_tls_cancel_parity(self):
+        """Cancel+close behaviour must be identical for direct and
+        negotiated TLS connections.
+        """
+        for use_direct_tls in (True, False):
+            with self.subTest(direct_tls=use_direct_tls):
+                if use_direct_tls:
+                    ssl_context = self._make_direct_tls_ssl_context()
+                else:
+                    ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+
+                con = await self.connect(
+                    host='localhost',
+                    user='ssl_user',
+                    ssl=ssl_context,
+                    direct_tls=use_direct_tls)
+                try:
+                    # Cancel an in-flight query
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+
+                    # Connection must remain usable
+                    val = await con.fetchval('SELECT 42')
+                    self.assertEqual(val, 42)
+                finally:
+                    await con.close()
+
+    @unittest.skipIf(
+        not hasattr(ssl.SSLContext, 'set_alpn_protocols'),
+        'ALPN not supported')
+    async def test_direct_tls_multiple_cancels(self):
+        """Multiple consecutive cancels on a direct TLS connection
+        must all succeed without errors or leaks.
+        """
+        ssl_context = self._make_direct_tls_ssl_context()
+
+        con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context,
+            direct_tls=True)
+
+        try:
+            for i in range(3):
+                with self.subTest(iteration=i):
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+
+                    self.assertEqual(
+                        await con.fetchval('SELECT %d' % (i + 1,)), i + 1)
+        finally:
+            await con.close()
+
+    @unittest.skipIf(
+        not hasattr(ssl.SSLContext, 'set_alpn_protocols'),
+        'ALPN not supported')
+    async def test_direct_tls_cancel_in_transaction(self):
+        """Cancel inside a transaction on direct TLS must leave the
+        connection in a recoverable state.
+        """
+        ssl_context = self._make_direct_tls_ssl_context()
+
+        con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context,
+            direct_tls=True)
+
+        try:
+            with self.assertRaises(asyncpg.InFailedSQLTransactionError):
+                async with con.transaction():
+                    task = self.loop.create_task(
+                        con.fetch('SELECT pg_sleep(20)'))
+                    await asyncio.sleep(0.1)
+                    task.cancel()
+
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+                    await con.fetch('SELECT generate_series(0, 10)')
+
+            # After the failed transaction, connection must still work
+            self.assertEqual(await con.fetchval('SELECT 42'), 42)
+        finally:
+            await con.close()
+
+
+@unittest.skipIf(os.environ.get('PGHOST'), 'unmanaged cluster')
+class TestNonSSLCancelRegression(tb.ConnectedTestCase):
+    """Regression tests: cancel and close on plain TCP and UNIX sockets
+    must continue to work after the direct-TLS cancel fix.
+    """
+
+    async def test_plain_tcp_cancel_no_error(self):
+        """Cancel on a non-SSL TCP connection must complete without error."""
+        con = await self.connect()
+        try:
+            with self.assertRaises(asyncio.TimeoutError):
+                await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+
+            self.assertEqual(await con.fetchval('SELECT 42'), 42)
+        finally:
+            await con.close()
+
+    async def test_plain_tcp_cancel_no_leak(self):
+        """Cancel on a non-SSL TCP connection must not leak connections."""
+        mon_con = await self.connect()
+        try:
+            count_before = await mon_con.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = 'postgres' AND pid != pg_backend_pid()"
+            )
+
+            con = await self.connect()
+            try:
+                with self.assertRaises(asyncio.TimeoutError):
+                    await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+                self.assertEqual(await con.fetchval('SELECT 1'), 1)
+            finally:
+                await con.close()
+
+            await asyncio.sleep(0.5)
+
+            count_after = await mon_con.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = 'postgres' AND pid != pg_backend_pid()"
+            )
+            self.assertEqual(count_before, count_after,
+                             'Connection leak detected on plain TCP cancel')
+        finally:
+            await mon_con.close()
+
+    @unittest.skipUnless(hasattr(socket, 'AF_UNIX'), 'UNIX sockets required')
+    async def test_unix_socket_cancel_no_error(self):
+        """Cancel on a UNIX socket connection must complete without error."""
+        con = await self.connect()
+        try:
+            with self.assertRaises(asyncio.TimeoutError):
+                await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+
+            self.assertEqual(await con.fetchval('SELECT 42'), 42)
+        finally:
+            await con.close()
+
+    async def test_plain_tcp_cancel_close_graceful(self):
+        """Cancel followed by close on plain TCP must be graceful."""
+        con = await self.connect()
+        try:
+            task = self.loop.create_task(
+                con.execute('SELECT pg_sleep(20)'))
+            await asyncio.sleep(0.1)
+            task.cancel()
+
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            # Connection must still be usable before close
+            self.assertEqual(await con.fetchval('SELECT 1'), 1)
+        finally:
+            await con.close()
+
+
+@unittest.skipIf(os.environ.get('PGHOST'), 'unmanaged cluster')
+class TestSSLCancelRegression(BaseTestSSLConnection):
+    """Regression tests: cancel on negotiated (non-direct) SSL connections
+    must continue to work correctly after the direct-TLS cancel fix.
+    """
+
+    def _add_hba_entry(self):
+        self.cluster.add_hba_entry(
+            type='hostssl', address=ipaddress.ip_network('127.0.0.0/24'),
+            database='postgres', user='ssl_user',
+            auth_method='trust')
+
+        self.cluster.add_hba_entry(
+            type='hostssl', address=ipaddress.ip_network('::1/128'),
+            database='postgres', user='ssl_user',
+            auth_method='trust')
+
+    async def test_negotiated_ssl_cancel_no_error(self):
+        """Cancel on a negotiated SSL connection must work without error."""
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+
+        con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context)
+
+        try:
+            self.assertTrue(con._protocol.is_ssl)
+
+            with self.assertRaises(asyncio.TimeoutError):
+                await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+
+            self.assertEqual(await con.fetchval('SELECT 42'), 42)
+        finally:
+            await con.close()
+
+    async def test_negotiated_ssl_cancel_no_leak(self):
+        """Cancel on negotiated SSL must not leak server connections."""
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+
+        mon_con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context)
+
+        try:
+            count_before = await mon_con.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = 'postgres' AND pid != pg_backend_pid()"
+            )
+
+            con = await self.connect(
+                host='localhost',
+                user='ssl_user',
+                ssl=ssl_context)
+            try:
+                with self.assertRaises(asyncio.TimeoutError):
+                    await con.execute('SELECT pg_sleep(20)', timeout=0.5)
+                self.assertEqual(await con.fetchval('SELECT 1'), 1)
+            finally:
+                await con.close()
+
+            await asyncio.sleep(0.5)
+
+            count_after = await mon_con.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = 'postgres' AND pid != pg_backend_pid()"
+            )
+            self.assertEqual(count_before, count_after,
+                             'Connection leak on negotiated SSL cancel')
+        finally:
+            await mon_con.close()
+
+    async def test_negotiated_ssl_cancel_close_graceful(self):
+        """Cancel+close on negotiated SSL must be graceful."""
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+
+        con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context)
+
+        try:
+            task = self.loop.create_task(
+                con.execute('SELECT pg_sleep(20)'))
+            await asyncio.sleep(0.1)
+            task.cancel()
+
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            self.assertEqual(await con.fetchval('SELECT 1'), 1)
+        finally:
+            await con.close()
+
+    @unittest.skipIf(
+        not hasattr(ssl.SSLContext, 'set_alpn_protocols'),
+        'ALPN not supported')
+    async def test_all_ssl_modes_cancel(self):
+        """Verify cancel works across direct_tls=True, direct_tls=False,
+        and default (no direct_tls) SSL connections.
+        """
+        test_cases = [
+            ('direct_tls=True', True),
+            ('direct_tls=False', False),
+            ('default (negotiated)', None),
+        ]
+
+        for label, direct_tls_val in test_cases:
+            with self.subTest(mode=label):
+                ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+                connect_kwargs = {
+                    'host': 'localhost',
+                    'user': 'ssl_user',
+                    'ssl': ssl_context,
+                }
+                if direct_tls_val is True:
+                    ssl_context.set_alpn_protocols(['postgresql'])
+                    connect_kwargs['direct_tls'] = True
+                elif direct_tls_val is False:
+                    connect_kwargs['direct_tls'] = False
+
+                con = await self.connect(**connect_kwargs)
+                try:
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await con.execute(
+                            'SELECT pg_sleep(20)', timeout=0.5)
+
+                    val = await con.fetchval('SELECT 42')
+                    self.assertEqual(val, 42)
+                finally:
+                    await con.close()

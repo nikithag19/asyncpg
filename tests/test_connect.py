@@ -1880,6 +1880,61 @@ class TestSSLConnection(BaseTestSSLConnection):
         finally:
             await con.close()
 
+    async def _test_ssl_cancel_no_leak(self, *, direct_tls):
+        # Regression test for issue #1211.
+        #
+        # Cancelling an in-flight query opens a *separate* short-lived
+        # connection to deliver the CancelRequest.  For a direct-TLS
+        # connection that cancel connection must also use direct TLS;
+        # before the fix it wrongly performed the STARTTLS (SSLRequest)
+        # negotiation, the server dropped the socket, a misleading
+        # "connection lost" error was raised, and the cancel connection
+        # leaked.
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+
+        con = await self.connect(
+            host='localhost',
+            user='ssl_user',
+            ssl=ssl_context,
+            direct_tls=direct_tls,
+        )
+        try:
+            self.assertTrue(con._protocol.is_ssl)
+
+            # Count server-side backends before the cancellation so we can
+            # assert nothing is leaked afterwards.
+            before = await con.fetchval(
+                'SELECT count(*) FROM pg_stat_activity')
+
+            # Trigger the cancel path via a client-side timeout on an
+            # in-flight query.  This must NOT raise a connection error.
+            with self.assertRaises(asyncio.TimeoutError):
+                await con.execute('SELECT pg_sleep(5)', timeout=0.5)
+
+            # The connection is still usable (no leak / no broken state).
+            self.assertEqual(await con.fetchval('SELECT 123'), 123)
+
+            # Give the server a moment to reap the transient cancel
+            # connection, then assert the backend count did not grow.
+            await asyncio.sleep(0.5)
+            after = await con.fetchval(
+                'SELECT count(*) FROM pg_stat_activity')
+            self.assertLessEqual(after, before)
+        finally:
+            await con.close()
+
+    async def test_ssl_connection_cancel_no_leak(self):
+        # Non-direct (postgres negotiation) TLS: cancel must be clean.
+        await self._test_ssl_cancel_no_leak(direct_tls=False)
+
+    async def test_ssl_connection_cancel_no_leak_direct_tls(self):
+        # Direct TLS: this is the flow that regressed in issue #1211.
+        # direct-TLS negotiation requires PostgreSQL 17+.
+        if self.cluster.get_pg_version() < (17, 0):
+            self.skipTest('direct TLS requires PostgreSQL 17 or later')
+        await self._test_ssl_cancel_no_leak(direct_tls=True)
+
     async def test_ssl_connection_sslmode(self):
         async def verify_works(sslmode, *, host='localhost'):
             con = None

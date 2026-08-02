@@ -1268,7 +1268,17 @@ async def _cancel(*, loop, addr, params: _ConnectionParameters,
     if isinstance(addr, str):
         tr, pr = await loop.create_unix_connection(CancelProto, addr)
     else:
-        if params.ssl and params.sslmode != SSLMode.allow:
+        if params.ssl and params.ssl_negotiation is SSLNegotiation.direct:
+            # For a direct-TLS connection the server expects a TLS
+            # ClientHello immediately, without the Postgres STARTTLS
+            # (SSLRequest) negotiation.  Mirror the main connection path
+            # (see _connect_addr) and let asyncio perform the TLS
+            # handshake directly; using _create_ssl_connection here would
+            # wrongly send an SSLRequest, causing the server to drop the
+            # socket and leaking the cancelled connection.
+            tr, pr = await loop.create_connection(
+                CancelProto, *addr, ssl=params.ssl)
+        elif params.ssl and params.sslmode != SSLMode.allow:
             tr, pr = await _create_ssl_connection(
                 CancelProto,
                 *addr,

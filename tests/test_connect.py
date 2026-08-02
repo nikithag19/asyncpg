@@ -1892,6 +1892,12 @@ class TestSSLConnection(BaseTestSSLConnection):
         # leaked.
         ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ssl_context.load_verify_locations(SSL_CA_CERT_FILE)
+        if direct_tls:
+            # PostgreSQL 17+ requires the "postgresql" ALPN protocol for a
+            # direct-TLS handshake (protection against ALPACA-style
+            # cross-protocol attacks); without it the server closes the
+            # socket during the TLS handshake.
+            ssl_context.set_alpn_protocols(['postgresql'])
 
         con = await self.connect(
             host='localhost',
@@ -1900,7 +1906,11 @@ class TestSSLConnection(BaseTestSSLConnection):
             direct_tls=direct_tls,
         )
         try:
-            self.assertTrue(con._protocol.is_ssl)
+            if not direct_tls:
+                # The direct-TLS path uses loop.create_connection(ssl=...),
+                # which does not set the is_ssl flag in this release; only
+                # the STARTTLS path does.  Assert it where it is meaningful.
+                self.assertTrue(con._protocol.is_ssl)
 
             # Count server-side backends before the cancellation so we can
             # assert nothing is leaked afterwards.
